@@ -222,135 +222,152 @@ class KeyboardSheet(
         view<View>(R.id.keyboard_modes).visibility = shownIf(!session.searchOnly)
         view<TextView>(R.id.keyboard_mode_send_label).text = if (yt) "YouTube D-pad" else "Type and send"
         view<TextView>(R.id.keyboard_mode_direct_label).text = if (yt) "Normal IME" else "Direct"
+        view<View>(R.id.keyboard_mode_send).contentDescription = if (yt) "YouTube D-pad batch mode" else "Type and send"
+        view<View>(R.id.keyboard_mode_direct).contentDescription = if (yt) "Normal text input" else "Direct"
+        paintMode(R.id.keyboard_mode_send, R.id.keyboard_mode_send_icon, R.id.keyboard_mode_send_label,
+            if (yt) session.youTubeDpadActive else session.mode == KeyboardMode.SEND)
+        paintMode(R.id.keyboard_mode_direct, R.id.keyboard_mode_direct_icon, R.id.keyboard_mode_direct_label,
+            if (yt) !session.youTubeDpadActive else session.mode == KeyboardMode.DIRECT)
 
-view(R.id.keyboard_mode_send).contentDescription = if (yt) "YouTube D-pad batch mode" else "Type and send"
-view(R.id.keyboard_mode_direct).contentDescription = if (yt) "Normal text input" else "Direct"
-paintMode(R.id.keyboard_mode_send, R.id.keyboard_mode_send_icon, R.id.keyboard_mode_send_label,
-if (yt) session.youTubeDpadActive else session.mode == KeyboardMode.SEND)
-paintMode(R.id.keyboard_mode_direct, R.id.keyboard_mode_direct_icon, R.id.keyboard_mode_direct_label,
-if (yt) !session.youTubeDpadActive else session.mode == KeyboardMode.DIRECT)
-view(R.id.keyboard_tv).apply {
-visibility = shownIf(session.direct)
-imageTintList = ColorStateList.valueOf(if (text.isEmpty()) theme.secondaryText else theme.primaryText)
+        view<ImageView>(R.id.keyboard_tv).apply {
+            visibility = shownIf(session.direct)
+            imageTintList = ColorStateList.valueOf(if (text.isEmpty()) theme.secondaryText else theme.primaryText)
+        }
+        input.showHint(session.placeholder)
+
+        val buttons = session.buttons
+        view<View>(R.id.keyboard_backspace).visibility = shownIf(buttons == FieldButtons.KEYS)
+        view<View>(R.id.keyboard_enter).visibility = shownIf(buttons == FieldButtons.KEYS)
+        view<ImageButton>(R.id.keyboard_send).apply {
+            visibility = shownIf(buttons != FieldButtons.KEYS)
+            setImageResource(if (buttons == FieldButtons.SEARCH) R.drawable.ic_search else R.drawable.ic_send)
+            contentDescription = if (buttons == FieldButtons.SEARCH) "Search on the TV" else "Send"
+            isEnabled = !session.sending
+        }
+
+        view<TextView>(R.id.keyboard_status).apply {
+            val status = session.status
+            visibility = shownIf(status != null)
+            if (status != null) {
+                if (this.text.toString() != status.text) this.text = status.text
+                setTextColor(if (status.isError) 0xFFE05555.toInt() else theme.secondaryText)
+            }
+        }
+        configureInput()
+    }
+
+    private fun shownIf(shown: Boolean) = if (shown) View.VISIBLE else View.GONE
+
+    private fun paintMode(half: Int, icon: Int, label: Int, selected: Boolean) {
+        val color = if (selected) theme.btnAccentText else theme.secondaryText
+        view<LinearLayout>(half).apply {
+            isSelected = selected
+            background = if (selected) rounded(theme.btnAccentBg, 17) else null
+        }
+        view<ImageView>(icon).imageTintList = ColorStateList.valueOf(color)
+        view<TextView>(label).setTextColor(color)
+    }
+
+    private fun configureInput() {
+        val kind = when {
+            session.searchOnly -> 2
+            session.direct -> 1
+            else -> 0
+        }
+        if (kind == inputKind) return
+        inputKind = kind
+        input.imeOptions = when (kind) {
+            2 -> EditorInfo.IME_ACTION_SEARCH
+            1 -> EditorInfo.IME_ACTION_NONE
+            else -> EditorInfo.IME_ACTION_SEND
+        }
+        input.inputType = InputType.TYPE_CLASS_TEXT or
+            (if (kind == 1) InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS else 0)
+        input.setSelection(input.length())
+        activity.getSystemService(InputMethodManager::class.java)?.restartInput(input)
+    }
+
+    // ── KeyboardInput.Host ────────────────────────────────────────────────────
+
+    override fun changed() = session.textChanged()
+    override fun emptyBackspace(source: BackspaceSource, at: Long) = session.emptyBackspace(source, at)
+    override fun enter() = session.action()
+    override val pinCaret get() = session.direct
+
+    companion object {
+        private const val YOUTUBE_STEP_DELAY_MS = 95L
+    }
 }
-input.showHint(session.placeholder)
-val buttons = session.buttons
-view(R.id.keyboard_backspace).visibility = shownIf(buttons == FieldButtons.KEYS)
-view(R.id.keyboard_enter).visibility = shownIf(buttons == FieldButtons.KEYS)
-view(R.id.keyboard_send).apply {
-visibility = shownIf(buttons != FieldButtons.KEYS)
-setImageResource(if (buttons == FieldButtons.SEARCH) R.drawable.ic_search else R.drawable.ic_send)
-contentDescription = if (buttons == FieldButtons.SEARCH) "Search on the TV" else "Send"
-isEnabled = !session.sending
-}
-view(R.id.keyboard_status).apply {
-val status = session.status
-visibility = shownIf(status != null)
-if (status != null) {
-if (this.text.toString() != status.text) this.text = status.text
-setTextColor(if (status.isError) 0xFFE05555.toInt() else theme.secondaryText)
-}
-}
-configureInput()
-}
-private fun shownIf(shown: Boolean) = if (shown) View.VISIBLE else View.GONE
-private fun paintMode(half: Int, icon: Int, label: Int, selected: Boolean) {
-val color = if (selected) theme.btnAccentText else theme.secondaryText
-view(half).apply {
-isSelected = selected
-background = if (selected) rounded(theme.btnAccentBg, 17) else null
-}
-view(icon).imageTintList = ColorStateList.valueOf(color)
-view(label).setTextColor(color)
-}
-private fun configureInput() {
-val kind = when {
-session.searchOnly -> 2
-session.direct -> 1
-else -> 0
-}
-if (kind == inputKind) return
-inputKind = kind
-input.imeOptions = when (kind) {
-2 -> EditorInfo.IME_ACTION_SEARCH
-1 -> EditorInfo.IME_ACTION_NONE
-else -> EditorInfo.IME_ACTION_SEND
-}
-input.inputType = InputType.TYPE_CLASS_TEXT or
-(if (kind == 1) InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS else 0)
-input.setSelection(input.length())
-activity.getSystemService(InputMethodManager::class.java)?.restartInput(input)
-}
-// ── KeyboardInput.Host ────────────────────────────────────────────────────
-override fun changed() = session.textChanged()
-override fun emptyBackspace(source: BackspaceSource, at: Long) = session.emptyBackspace(source, at)
-override fun enter() = session.action()
-override val pinCaret get() = session.direct
-companion object {
-private const val YOUTUBE_STEP_DELAY_MS = 95L
-}
-}
+
 /**
-• Translates text into D-pad pointer button sequences for YouTube's 7-column alphabetical grid:
-• row 0: A B C D E F G
-• row 1: H I J K L M N
-• row 2: O P Q R S T U
-• row 3: V W X Y Z - '
-• row 4: Space at col 0
-*/
+ * Translates text into D-pad pointer button sequences for YouTube's 7-column alphabetical grid:
+ *   row 0: A B C D E F G
+ *   row 1: H I J K L M N
+ *   row 2: O P Q R S T U
+ *   row 3: V W X Y Z - '
+ *   row 4: Space at col 0
+ */
 internal object YouTubeDpadGrid {
-data class Plan(val keys: List, val skipped: String)
-private const val SPACE_ROW = 4
-private const val SPACE_COL = 0
-private val COORDS: Map<Char, Pair<Int, Int>> = buildMap {
-val rows = listOf(
-"ABCDEFG",
-"HIJKLMN",
-"OPQRSTU",
-"VWXYZ-'",
-)
-rows.forEachIndexed { row, chars ->
-chars.forEachIndexed { col, ch -> put(ch, row to col) }
-}
-put(' ', SPACE_ROW to SPACE_COL)
-}
-fun isYouTubeAppId(appId: String?): Boolean =
-appId?.contains("youtube", ignoreCase = true) == true
-fun plan(raw: String): Plan {
-val keys = mutableListOf()
-val skipped = StringBuilder()
-var curR = 0
-var curC = 0
-for (rawCh in raw) {
-val ch = when (rawCh) {
-'’', '‘' -> '''
-'–', '—' -> '-'
-else -> rawCh.uppercaseChar()
-}
-val target = COORDS[ch]
-if (target == null) {
-if (ch !in skipped) skipped.append(rawCh)
-continue
-}
-val (targetR, targetC) = target
-// Move up from Space row before moving right so we never hit Clear/Backspace
-if (curR == SPACE_ROW && targetR < SPACE_ROW) {
-repeat(curR - targetR) { keys.add("UP") }
-curR = targetR
-}
-// Move left to col 0 before dropping to Space row
-if (targetR == SPACE_ROW && curC > SPACE_COL) {
-repeat(curC - SPACE_COL) { keys.add("LEFT") }
-curC = SPACE_COL
-}
-val dr = targetR - curR
-val dc = targetC - curC
-repeat(kotlin.math.abs(dr)) { keys.add(if (dr > 0) "DOWN" else "UP") }
-repeat(kotlin.math.abs(dc)) { keys.add(if (dc > 0) "RIGHT" else "LEFT") }
-keys.add("ENTER")
-curR = targetR
-curC = targetC
-}
-return Plan(keys, skipped.toString())
-}
+    data class Plan(val keys: List<String>, val skipped: String)
+
+    private const val SPACE_ROW = 4
+    private const val SPACE_COL = 0
+
+    private val COORDS: Map<Char, Pair<Int, Int>> = buildMap {
+        val rows = listOf(
+            "ABCDEFG",
+            "HIJKLMN",
+            "OPQRSTU",
+            "VWXYZ-'",
+        )
+        rows.forEachIndexed { row, chars ->
+            chars.forEachIndexed { col, ch -> put(ch, row to col) }
+        }
+        put(' ', SPACE_ROW to SPACE_COL)
+    }
+
+    fun isYouTubeAppId(appId: String?): Boolean =
+        appId?.contains("youtube", ignoreCase = true) == true
+
+    fun plan(raw: String): Plan {
+        val keys = mutableListOf<String>()
+        val skipped = StringBuilder()
+        var curR = 0
+        var curC = 0
+
+        for (rawCh in raw) {
+            val ch = when (rawCh) {
+                '\u2019', '\u2018' -> '\''
+                '\u2013', '\u2014' -> '-'
+                else -> rawCh.uppercaseChar()
+            }
+            val target = COORDS[ch]
+            if (target == null) {
+                if (ch !in skipped) skipped.append(rawCh)
+                continue
+            }
+            val (targetR, targetC) = target
+
+            // Move up from Space row before moving right so we never hit Clear/Backspace
+            if (curR == SPACE_ROW && targetR < SPACE_ROW) {
+                repeat(curR - targetR) { keys.add("UP") }
+                curR = targetR
+            }
+            // Move left to col 0 before dropping to Space row
+            if (targetR == SPACE_ROW && curC > SPACE_COL) {
+                repeat(curC - SPACE_COL) { keys.add("LEFT") }
+                curC = SPACE_COL
+            }
+
+            val dr = targetR - curR
+            val dc = targetC - curC
+            repeat(kotlin.math.abs(dr)) { keys.add(if (dr > 0) "DOWN" else "UP") }
+            repeat(kotlin.math.abs(dc)) { keys.add(if (dc > 0) "RIGHT" else "LEFT") }
+            keys.add("ENTER")
+
+            curR = targetR
+            curC = targetC
+        }
+        return Plan(keys, skipped.toString())
+    }
 }
