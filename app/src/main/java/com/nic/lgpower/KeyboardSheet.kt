@@ -42,6 +42,7 @@ class KeyboardSheet(
     private var inputKind = -1
     private val tv = TvStore.activeId(prefs)
     @Volatile private var closed = false
+    @Volatile private var activeYouTubeAppId = "youtube.leanback.v4"
 
     init {
         dialog.setContentView(R.layout.dialog_keyboard_input)
@@ -107,7 +108,9 @@ class KeyboardSheet(
             activity.runOnUiThread { if (dialog.isShowing) session.focusChanged(focus, moved) }
         }
         val stopAppWatch = client.watchForegroundApp { payload ->
-            val active = YouTubeDpadGrid.isYouTubeAppId(payload?.optString("appId"))
+            val appId = payload?.optString("appId").orEmpty()
+            val active = appId.contains("youtube", ignoreCase = true)
+            if (active) activeYouTubeAppId = appId
             activity.runOnUiThread { if (dialog.isShowing) session.youTubeActiveChanged(active) }
         }
         activity.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
@@ -141,16 +144,19 @@ class KeyboardSheet(
     }
 
     private fun run(op: TypeOp, done: (TypeResult) -> Unit) {
-        val viaYouTube = session.youTubeDpadActive
+        val youtubeSearch = session.youTubeSearchActive
+        val youtubeAppId = activeYouTubeAppId
         Thread {
             val result = when {
                 TvStore.activeId(prefs) != tv -> TypeResult.Failed("Typing stopped, you switched TV")
                 client.confirmedOff() -> TypeResult.Failed("The TV is off")
                 else -> when (op) {
                     is TypeOp.Insert -> client.typeText(op.text)
-                    is TypeOp.SendDraft -> if (viaYouTube) sendYouTubeText(op.text) else client.typeText(op.text)
+                    is TypeOp.SendDraft -> if (youtubeSearch) {
+                        mapResult(client.searchYouTube(youtubeAppId, op.text))
+                    } else client.typeText(op.text)
                     is TypeOp.Delete -> client.deleteCharacters(op.count, op.backspace, { closed }) { session.typingWaits }
-                    TypeOp.Enter -> if (viaYouTube) mapKeyResult(client.pressKey("ENTER")) else client.sendEnterKey()
+                    TypeOp.Enter -> client.sendEnterKey()
                     is TypeOp.Search -> search(op.text)
                 }
             }
@@ -159,36 +165,7 @@ class KeyboardSheet(
         }.start()
     }
 
-    private fun sendYouTubeText(text: String): TypeResult {
-        val plan = YouTubeDpadGrid.plan(text)
-        if (plan.keys.isEmpty()) {
-            return TypeResult.Failed("Only A–Z, spaces, - and ' are supported in YouTube D-pad mode")
-        }
-        for (i in plan.keys.indices) {
-            if (closed) return TypeResult.Failed("Typing stopped, keyboard closed")
-            if (TvStore.activeId(prefs) != tv) return TypeResult.Failed("Typing stopped, you switched TV")
-            if (client.confirmedOff()) return TypeResult.Failed("The TV is off")
-            val result = mapKeyResult(client.pressKey(plan.keys[i]))
-            if (result !== TypeResult.Typed) return result
-            if (i < plan.keys.lastIndex) {
-                try {
-                    Thread.sleep(YOUTUBE_STEP_DELAY_MS)
-                } catch (_: InterruptedException) {
-                    return TypeResult.Failed("Typing stopped")
-                }
-            }
-        }
-        if (plan.skipped.isNotEmpty()) {
-            handler.post {
-                if (!activity.isFinishing) {
-                    Toast.makeText(activity, "Skipped unsupported: ${plan.skipped}", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-        return TypeResult.Typed
-    }
-
-    private fun mapKeyResult(r: WebOsClient.Result): TypeResult = when (r) {
+    private fun mapResult(r: WebOsClient.Result): TypeResult = when (r) {
         is WebOsClient.Result.Success -> TypeResult.Typed
         is WebOsClient.Result.NeedsPairing -> TypeResult.NeedsPairing
         is WebOsClient.Result.Error -> TypeResult.Failed(r.shown)
@@ -220,14 +197,14 @@ class KeyboardSheet(
     override fun render() {
         val yt = session.youTubeActive && !session.searchOnly
         view<View>(R.id.keyboard_modes).visibility = shownIf(!session.searchOnly)
-        view<TextView>(R.id.keyboard_mode_send_label).text = if (yt) "YouTube D-pad" else "Type and send"
+        view<TextView>(R.id.keyboard_mode_send_label).text = if (yt) "Instant search" else "Type and send"
         view<TextView>(R.id.keyboard_mode_direct_label).text = if (yt) "Normal IME" else "Direct"
-        view<View>(R.id.keyboard_mode_send).contentDescription = if (yt) "YouTube D-pad batch mode" else "Type and send"
+        view<View>(R.id.keyboard_mode_send).contentDescription = if (yt) "Instant YouTube search" else "Type and send"
         view<View>(R.id.keyboard_mode_direct).contentDescription = if (yt) "Normal text input" else "Direct"
         paintMode(R.id.keyboard_mode_send, R.id.keyboard_mode_send_icon, R.id.keyboard_mode_send_label,
-            if (yt) session.youTubeDpadActive else session.mode == KeyboardMode.SEND)
+            if (yt) session.youTubeSearchActive else session.mode == KeyboardMode.SEND)
         paintMode(R.id.keyboard_mode_direct, R.id.keyboard_mode_direct_icon, R.id.keyboard_mode_direct_label,
-            if (yt) !session.youTubeDpadActive else session.mode == KeyboardMode.DIRECT)
+            if (yt) !session.youTubeSearchActive else session.mode == KeyboardMode.DIRECT)
 
         view<ImageView>(R.id.keyboard_tv).apply {
             visibility = shownIf(session.direct)
@@ -293,81 +270,4 @@ class KeyboardSheet(
     override fun emptyBackspace(source: BackspaceSource, at: Long) = session.emptyBackspace(source, at)
     override fun enter() = session.action()
     override val pinCaret get() = session.direct
-
-    companion object {
-        private const val YOUTUBE_STEP_DELAY_MS = 95L
-    }
-}
-
-/**
- * Translates text into D-pad pointer button sequences for YouTube's 7-column alphabetical grid:
- *   row 0: A B C D E F G
- *   row 1: H I J K L M N
- *   row 2: O P Q R S T U
- *   row 3: V W X Y Z - '
- *   row 4: Space at col 0
- */
-internal object YouTubeDpadGrid {
-    data class Plan(val keys: List<String>, val skipped: String)
-
-    private const val SPACE_ROW = 4
-    private const val SPACE_COL = 0
-
-    private val COORDS: Map<Char, Pair<Int, Int>> = buildMap {
-        val rows = listOf(
-            "ABCDEFG",
-            "HIJKLMN",
-            "OPQRSTU",
-            "VWXYZ-'",
-        )
-        rows.forEachIndexed { row, chars ->
-            chars.forEachIndexed { col, ch -> put(ch, row to col) }
-        }
-        put(' ', SPACE_ROW to SPACE_COL)
-    }
-
-    fun isYouTubeAppId(appId: String?): Boolean =
-        appId?.contains("youtube", ignoreCase = true) == true
-
-    fun plan(raw: String): Plan {
-        val keys = mutableListOf<String>()
-        val skipped = StringBuilder()
-        var curR = 0
-        var curC = 0
-
-        for (rawCh in raw) {
-            val ch = when (rawCh) {
-                '\u2019', '\u2018' -> '\''
-                '\u2013', '\u2014' -> '-'
-                else -> rawCh.uppercaseChar()
-            }
-            val target = COORDS[ch]
-            if (target == null) {
-                if (ch !in skipped) skipped.append(rawCh)
-                continue
-            }
-            val (targetR, targetC) = target
-
-            // Move up from Space row before moving right so we never hit Clear/Backspace
-            if (curR == SPACE_ROW && targetR < SPACE_ROW) {
-                repeat(curR - targetR) { keys.add("UP") }
-                curR = targetR
-            }
-            // Move left to col 0 before dropping to Space row
-            if (targetR == SPACE_ROW && curC > SPACE_COL) {
-                repeat(curC - SPACE_COL) { keys.add("LEFT") }
-                curC = SPACE_COL
-            }
-
-            val dr = targetR - curR
-            val dc = targetC - curC
-            repeat(kotlin.math.abs(dr)) { keys.add(if (dr > 0) "DOWN" else "UP") }
-            repeat(kotlin.math.abs(dc)) { keys.add(if (dc > 0) "RIGHT" else "LEFT") }
-            keys.add("ENTER")
-
-            curR = targetR
-            curC = targetC
-        }
-        return Plan(keys, skipped.toString())
-    }
 }

@@ -10,6 +10,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
@@ -1605,6 +1606,17 @@ class WebOsClient(appContext: Context) {
         "ssap://system.launcher/open",
         JSONObject().put("target", TypingSupport.browserTarget(text))
     )
+
+    fun searchYouTube(appId: String, query: String): Result {
+        val contentTarget = "https://youtube.com/results?search_query=${URLEncoder.encode(query.trim(), "UTF-8")}"
+        val params = JSONObject().put("contentTarget", contentTarget)
+        return execute(
+            "ssap://com.webos.applicationManager/launch",
+            JSONObject()
+                .put("id", appId.ifEmpty { "youtube.leanback.v4" })
+                .put("params", params)
+        )
+    }
 
     private val fieldWatch = FieldWatch(SystemClock::elapsedRealtime)
 
