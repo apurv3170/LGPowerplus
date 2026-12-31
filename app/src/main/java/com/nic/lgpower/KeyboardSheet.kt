@@ -94,24 +94,27 @@ class KeyboardSheet(
         listOf(backspace, enter).forEach { it.imageTintList = ColorStateList.valueOf(theme.primaryText) }
         backspace.setOnClickListener { tick(it); session.backspaceButton() }
         backspace.setOnLongClickListener { button ->
-            // Not pressed once the finger lifts, slides off the button or the touch is cancelled
             session.holdBackspace { dialog.isShowing && button.isShown && button.isPressed }
             true
         }
         enter.setOnClickListener { tick(it); session.enter() }
 
         input.setOnEditorActionListener { _, _, event ->
-            // A key press arrives in onKeyDown; this is the keyboard's action button
             if (event != null) false else { tick(input); session.action(); true }
         }
 
         val stopFocusWatch = client.watchKeyboardFocus { focus, moved ->
             activity.runOnUiThread { if (dialog.isShowing) session.focusChanged(focus, moved) }
         }
+        val stopAppWatch = client.watchForegroundApp { payload ->
+            val active = YouTubeDpadGrid.isYouTubeAppId(payload?.optString("appId"))
+            activity.runOnUiThread { if (dialog.isShowing) session.youTubeActiveChanged(active) }
+        }
         activity.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
         dialog.setOnDismissListener {
             closed = true
             stopFocusWatch()
+            stopAppWatch()
             activity.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED)
             onClosed()
         }
@@ -120,8 +123,6 @@ class KeyboardSheet(
         dialog.show()
         input.requestFocus()
 
-        // A firmware update lifts the refusal; the version is read now, so the sheet leaves search
-        // mode on its own when the TV reports a new one
         Thread {
             client.refreshSoftwareVersion()
             activity.runOnUiThread {
@@ -130,6 +131,7 @@ class KeyboardSheet(
         }.start()
         return {
             stopFocusWatch()
+            stopAppWatch()
             close()
         }
     }
@@ -139,23 +141,57 @@ class KeyboardSheet(
     }
 
     private fun run(op: TypeOp, done: (TypeResult) -> Unit) {
+        val viaYouTube = session.youTubeDpadActive
         Thread {
             val result = when {
-                // Work left from a closed sheet must not reach a TV picked since
                 TvStore.activeId(prefs) != tv -> TypeResult.Failed("Typing stopped, you switched TV")
-                // In standby a TV can keep the socket open and answer every call with success
                 client.confirmedOff() -> TypeResult.Failed("The TV is off")
                 else -> when (op) {
                     is TypeOp.Insert -> client.typeText(op.text)
-                    is TypeOp.SendDraft -> client.typeText(op.text)
+                    is TypeOp.SendDraft -> if (viaYouTube) sendYouTubeText(op.text) else client.typeText(op.text)
                     is TypeOp.Delete -> client.deleteCharacters(op.count, op.backspace, { closed }) { session.typingWaits }
-                    TypeOp.Enter -> client.sendEnterKey()
+                    TypeOp.Enter -> if (viaYouTube) mapKeyResult(client.pressKey("ENTER")) else client.sendEnterKey()
                     is TypeOp.Search -> search(op.text)
                 }
             }
             if (result === TypeResult.Refused) TypingSupport.markRefused(prefs)
             handler.post { done(result) }
         }.start()
+    }
+
+    private fun sendYouTubeText(text: String): TypeResult {
+        val plan = YouTubeDpadGrid.plan(text)
+        if (plan.keys.isEmpty()) {
+            return TypeResult.Failed("Only A–Z, spaces, - and ' are supported in YouTube D-pad mode")
+        }
+        for (i in plan.keys.indices) {
+            if (closed) return TypeResult.Failed("Typing stopped, keyboard closed")
+            if (TvStore.activeId(prefs) != tv) return TypeResult.Failed("Typing stopped, you switched TV")
+            if (client.confirmedOff()) return TypeResult.Failed("The TV is off")
+            val result = mapKeyResult(client.pressKey(plan.keys[i]))
+            if (result !== TypeResult.Typed) return result
+            if (i < plan.keys.lastIndex) {
+                try {
+                    Thread.sleep(YOUTUBE_STEP_DELAY_MS)
+                } catch (_: InterruptedException) {
+                    return TypeResult.Failed("Typing stopped")
+                }
+            }
+        }
+        if (plan.skipped.isNotEmpty()) {
+            handler.post {
+                if (!activity.isFinishing) {
+                    Toast.makeText(activity, "Skipped unsupported: ${plan.skipped}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        return TypeResult.Typed
+    }
+
+    private fun mapKeyResult(r: WebOsClient.Result): TypeResult = when (r) {
+        is WebOsClient.Result.Success -> TypeResult.Typed
+        is WebOsClient.Result.NeedsPairing -> TypeResult.NeedsPairing
+        is WebOsClient.Result.Error -> TypeResult.Failed(r.shown)
     }
 
     private fun search(text: String): TypeResult = when (val r = client.openInBrowser(text)) {
@@ -182,76 +218,139 @@ class KeyboardSheet(
     }
 
     override fun render() {
+        val yt = session.youTubeActive && !session.searchOnly
         view<View>(R.id.keyboard_modes).visibility = shownIf(!session.searchOnly)
-        paintMode(R.id.keyboard_mode_send, R.id.keyboard_mode_send_icon, R.id.keyboard_mode_send_label,
-            session.mode == KeyboardMode.SEND)
-        paintMode(R.id.keyboard_mode_direct, R.id.keyboard_mode_direct_icon, R.id.keyboard_mode_direct_label,
-            session.mode == KeyboardMode.DIRECT)
+        view<TextView>(R.id.keyboard_mode_send_label).text = if (yt) "YouTube D-pad" else "Type and send"
+        view<TextView>(R.id.keyboard_mode_direct_label).text = if (yt) "Normal IME" else "Direct"
 
-        view<ImageView>(R.id.keyboard_tv).apply {
-            visibility = shownIf(session.direct)
-            imageTintList = ColorStateList.valueOf(if (text.isEmpty()) theme.secondaryText else theme.primaryText)
-        }
-        input.showHint(session.placeholder)
-
-        val buttons = session.buttons
-        view<View>(R.id.keyboard_backspace).visibility = shownIf(buttons == FieldButtons.KEYS)
-        view<View>(R.id.keyboard_enter).visibility = shownIf(buttons == FieldButtons.KEYS)
-        view<ImageButton>(R.id.keyboard_send).apply {
-            visibility = shownIf(buttons != FieldButtons.KEYS)
-            setImageResource(if (buttons == FieldButtons.SEARCH) R.drawable.ic_search else R.drawable.ic_send)
-            contentDescription = if (buttons == FieldButtons.SEARCH) "Search on the TV" else "Send"
-            isEnabled = !session.sending
-        }
-
-        view<TextView>(R.id.keyboard_status).apply {
-            val status = session.status
-            visibility = shownIf(status != null)
-            if (status != null) {
-                if (this.text.toString() != status.text) this.text = status.text
-                setTextColor(if (status.isError) 0xFFE05555.toInt() else theme.secondaryText)
-            }
-        }
-        configureInput()
-    }
-
-    private fun shownIf(shown: Boolean) = if (shown) View.VISIBLE else View.GONE
-
-    private fun paintMode(half: Int, icon: Int, label: Int, selected: Boolean) {
-        val color = if (selected) theme.btnAccentText else theme.secondaryText
-        view<LinearLayout>(half).apply {
-            isSelected = selected
-            background = if (selected) rounded(theme.btnAccentBg, 17) else null
-        }
-        view<ImageView>(icon).imageTintList = ColorStateList.valueOf(color)
-        view<TextView>(label).setTextColor(color)
-    }
-
-    // Changing these restarts the keyboard's session, so only on a real change
-    private fun configureInput() {
-        val kind = when {
-            session.searchOnly -> 2
-            session.direct -> 1
-            else -> 0
-        }
-        if (kind == inputKind) return
-        inputKind = kind
-        input.imeOptions = when (kind) {
-            2 -> EditorInfo.IME_ACTION_SEARCH
-            // The keyboard then shows a return key and sends Enter
-            1 -> EditorInfo.IME_ACTION_NONE
-            else -> EditorInfo.IME_ACTION_SEND
-        }
-        input.inputType = InputType.TYPE_CLASS_TEXT or
-            (if (kind == 1) InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS else 0)
-        input.setSelection(input.length())
-        activity.getSystemService(InputMethodManager::class.java)?.restartInput(input)
-    }
-
-    // ── KeyboardInput.Host ────────────────────────────────────────────────────
-
-    override fun changed() = session.textChanged()
-    override fun emptyBackspace(source: BackspaceSource, at: Long) = session.emptyBackspace(source, at)
-    override fun enter() = session.action()
-    override val pinCaret get() = session.direct
+view(R.id.keyboard_mode_send).contentDescription = if (yt) "YouTube D-pad batch mode" else "Type and send"
+view(R.id.keyboard_mode_direct).contentDescription = if (yt) "Normal text input" else "Direct"
+paintMode(R.id.keyboard_mode_send, R.id.keyboard_mode_send_icon, R.id.keyboard_mode_send_label,
+if (yt) session.youTubeDpadActive else session.mode == KeyboardMode.SEND)
+paintMode(R.id.keyboard_mode_direct, R.id.keyboard_mode_direct_icon, R.id.keyboard_mode_direct_label,
+if (yt) !session.youTubeDpadActive else session.mode == KeyboardMode.DIRECT)
+view(R.id.keyboard_tv).apply {
+visibility = shownIf(session.direct)
+imageTintList = ColorStateList.valueOf(if (text.isEmpty()) theme.secondaryText else theme.primaryText)
+}
+input.showHint(session.placeholder)
+val buttons = session.buttons
+view(R.id.keyboard_backspace).visibility = shownIf(buttons == FieldButtons.KEYS)
+view(R.id.keyboard_enter).visibility = shownIf(buttons == FieldButtons.KEYS)
+view(R.id.keyboard_send).apply {
+visibility = shownIf(buttons != FieldButtons.KEYS)
+setImageResource(if (buttons == FieldButtons.SEARCH) R.drawable.ic_search else R.drawable.ic_send)
+contentDescription = if (buttons == FieldButtons.SEARCH) "Search on the TV" else "Send"
+isEnabled = !session.sending
+}
+view(R.id.keyboard_status).apply {
+val status = session.status
+visibility = shownIf(status != null)
+if (status != null) {
+if (this.text.toString() != status.text) this.text = status.text
+setTextColor(if (status.isError) 0xFFE05555.toInt() else theme.secondaryText)
+}
+}
+configureInput()
+}
+private fun shownIf(shown: Boolean) = if (shown) View.VISIBLE else View.GONE
+private fun paintMode(half: Int, icon: Int, label: Int, selected: Boolean) {
+val color = if (selected) theme.btnAccentText else theme.secondaryText
+view(half).apply {
+isSelected = selected
+background = if (selected) rounded(theme.btnAccentBg, 17) else null
+}
+view(icon).imageTintList = ColorStateList.valueOf(color)
+view(label).setTextColor(color)
+}
+private fun configureInput() {
+val kind = when {
+session.searchOnly -> 2
+session.direct -> 1
+else -> 0
+}
+if (kind == inputKind) return
+inputKind = kind
+input.imeOptions = when (kind) {
+2 -> EditorInfo.IME_ACTION_SEARCH
+1 -> EditorInfo.IME_ACTION_NONE
+else -> EditorInfo.IME_ACTION_SEND
+}
+input.inputType = InputType.TYPE_CLASS_TEXT or
+(if (kind == 1) InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS else 0)
+input.setSelection(input.length())
+activity.getSystemService(InputMethodManager::class.java)?.restartInput(input)
+}
+// ── KeyboardInput.Host ────────────────────────────────────────────────────
+override fun changed() = session.textChanged()
+override fun emptyBackspace(source: BackspaceSource, at: Long) = session.emptyBackspace(source, at)
+override fun enter() = session.action()
+override val pinCaret get() = session.direct
+companion object {
+private const val YOUTUBE_STEP_DELAY_MS = 95L
+}
+}
+/**
+• Translates text into D-pad pointer button sequences for YouTube's 7-column alphabetical grid:
+• row 0: A B C D E F G
+• row 1: H I J K L M N
+• row 2: O P Q R S T U
+• row 3: V W X Y Z - '
+• row 4: Space at col 0
+*/
+internal object YouTubeDpadGrid {
+data class Plan(val keys: List, val skipped: String)
+private const val SPACE_ROW = 4
+private const val SPACE_COL = 0
+private val COORDS: Map<Char, Pair<Int, Int>> = buildMap {
+val rows = listOf(
+"ABCDEFG",
+"HIJKLMN",
+"OPQRSTU",
+"VWXYZ-'",
+)
+rows.forEachIndexed { row, chars ->
+chars.forEachIndexed { col, ch -> put(ch, row to col) }
+}
+put(' ', SPACE_ROW to SPACE_COL)
+}
+fun isYouTubeAppId(appId: String?): Boolean =
+appId?.contains("youtube", ignoreCase = true) == true
+fun plan(raw: String): Plan {
+val keys = mutableListOf()
+val skipped = StringBuilder()
+var curR = 0
+var curC = 0
+for (rawCh in raw) {
+val ch = when (rawCh) {
+'’', '‘' -> '''
+'–', '—' -> '-'
+else -> rawCh.uppercaseChar()
+}
+val target = COORDS[ch]
+if (target == null) {
+if (ch !in skipped) skipped.append(rawCh)
+continue
+}
+val (targetR, targetC) = target
+// Move up from Space row before moving right so we never hit Clear/Backspace
+if (curR == SPACE_ROW && targetR < SPACE_ROW) {
+repeat(curR - targetR) { keys.add("UP") }
+curR = targetR
+}
+// Move left to col 0 before dropping to Space row
+if (targetR == SPACE_ROW && curC > SPACE_COL) {
+repeat(curC - SPACE_COL) { keys.add("LEFT") }
+curC = SPACE_COL
+}
+val dr = targetR - curR
+val dc = targetC - curC
+repeat(kotlin.math.abs(dr)) { keys.add(if (dr > 0) "DOWN" else "UP") }
+repeat(kotlin.math.abs(dc)) { keys.add(if (dc > 0) "RIGHT" else "LEFT") }
+keys.add("ENTER")
+curR = targetR
+curC = targetC
+}
+return Plan(keys, skipped.toString())
+}
 }
