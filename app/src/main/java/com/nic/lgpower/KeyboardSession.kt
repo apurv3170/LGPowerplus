@@ -36,6 +36,9 @@ class KeyboardSession(
         private set
     var searchOnly = searchOnly
         private set
+    var youTubeActive = false
+        private set
+    private var youTubeDpad = false
     var sending = false
         private set
     private var focus = KeyboardFocus.UNKNOWN
@@ -59,7 +62,9 @@ class KeyboardSession(
     /** More typing waits behind the call that is out. */
     val typingWaits get() = queue.backlog || holdWaits
 
-    val direct get() = mode == KeyboardMode.DIRECT && !searchOnly
+    val youTubeDpadActive get() = youTubeActive && youTubeDpad && !searchOnly
+
+    val direct get() = mode == KeyboardMode.DIRECT && !searchOnly && !youTubeActive
 
     val buttons get() = when {
         searchOnly -> FieldButtons.SEARCH
@@ -69,6 +74,7 @@ class KeyboardSession(
 
     val placeholder get() = when {
         searchOnly -> "Search the web on the TV…"
+        youTubeDpadActive -> "Type A–Z, space, - or '…"
         !direct -> "Type here…"
         focus == KeyboardFocus.NO_FIELD -> "Waiting for a text field"
         else -> "Letters go to the TV"
@@ -78,6 +84,7 @@ class KeyboardSession(
         error?.let { return KeyboardStatus(it, true) }
         return when {
             searchOnly -> KeyboardStatus(SEARCH_ONLY_MESSAGE, false)
+            youTubeDpadActive -> KeyboardStatus(if (sending) YOUTUBE_SENDING_MESSAGE else YOUTUBE_DPAD_MESSAGE, false)
             focus == KeyboardFocus.NO_FIELD -> KeyboardStatus("Select a text field on the TV first", false)
             else -> null
         }
@@ -149,7 +156,17 @@ class KeyboardSession(
     }
 
     fun switchMode(to: KeyboardMode) {
-        if (searchOnly || to == mode) return
+        if (searchOnly) return
+        if (youTubeActive) {
+            val wantDpad = to == KeyboardMode.SEND
+            if (wantDpad == youTubeDpad) return
+            youTubeDpad = wantDpad
+            error = null
+            backspace.reset()
+            field.render()
+            return
+        }
+        if (to == mode) return
         if (direct) sync(-1, -1) else draft = field.text
         mode = to
         sent = ""
@@ -157,6 +174,30 @@ class KeyboardSession(
         show(if (to == KeyboardMode.DIRECT) "" else draft)
         backspace.reset()
         saveMode(to)
+        field.render()
+    }
+
+    /** True while the TV reports a YouTube app in front (e.g. youtube.leanback.v4). */
+    fun youTubeActiveChanged(active: Boolean) {
+        if (active == youTubeActive) return
+        youTubeActive = active
+        if (active) {
+            if (mode == KeyboardMode.DIRECT && !searchOnly) {
+                sync(-1, -1)
+                sent = ""
+                show("")
+            }
+            youTubeDpad = true
+        } else {
+            youTubeDpad = false
+            if (mode == KeyboardMode.DIRECT && !searchOnly) {
+                draft = field.text
+                sent = ""
+                show("")
+            }
+        }
+        error = null
+        backspace.reset()
         field.render()
     }
 
@@ -292,6 +333,9 @@ class KeyboardSession(
         const val REPEAT_MS = 55L
         const val SEARCH_ONLY_MESSAGE =
             "Newer LG TVs (webOS 25 and 26) block typing from apps. Send searches the web on the TV instead."
+        const val YOUTUBE_DPAD_MESSAGE =
+            "YouTube detected · D-pad mode (place cursor on A, then tap Send)"
+        const val YOUTUBE_SENDING_MESSAGE = "Sending to YouTube via D-pad…"
         private val LINE_BREAKS = Regex("\r\n|\r|\n")
     }
 }
